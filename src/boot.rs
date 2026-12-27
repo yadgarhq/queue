@@ -19,7 +19,6 @@ use std::net::SocketAddr;
 
 use tonic::transport::{Channel, Server};
 use yadgar_lifecycle::{drain_within, shutdown, Drain, DRAIN_BUDGET};
-use yadgar_queue::pb::yadgar::queueapi::v1::queue_service_server::QueueServiceServer;
 use yadgar_queue::rotate::{self, Inputs, Schedule};
 use yadgar_queue::serve::{ClientAuth, ServerTls};
 use yadgar_queue::service::Queue;
@@ -115,7 +114,7 @@ pub async fn serve_until_drained(
     let (ask_to_stop, stop_requested) = tokio::sync::oneshot::channel();
     let serving = tokio::spawn(
         server
-            .add_service(QueueServiceServer::new(Queue::new(channel, ceiling)))
+            .add_service(Queue::new(channel, ceiling).into_server())
             .serve_with_shutdown(addr, async {
                 let _ = stop_requested.await;
             }),

@@ -37,7 +37,6 @@ use yadgar_queue::pb::yadgar::queue::v1::queue_db_service_server::{
 };
 use yadgar_queue::pb::yadgar::queueapi::v1 as api;
 use yadgar_queue::pb::yadgar::queueapi::v1::queue_service_client::QueueServiceClient;
-use yadgar_queue::pb::yadgar::queueapi::v1::queue_service_server::QueueServiceServer;
 use yadgar_queue::serve;
 use yadgar_queue::service::Queue;
 
@@ -330,7 +329,7 @@ pub async fn serve_tls(pki: &Pki, client_auth: &str, db: Channel) -> Served {
     let (port, incoming) = bind().await;
     let router = serve::builder(Some(&tls), &limits())
         .unwrap()
-        .add_service(QueueServiceServer::new(Queue::new(db, CEILING)));
+        .add_service(Queue::new(db, CEILING).into_server());
     tokio::spawn(async move {
         let _ = router.serve_with_incoming(incoming).await;
     });
@@ -353,7 +352,7 @@ pub async fn serve_cleartext(db: Channel) -> QueueServiceClient<Channel> {
     let (port, incoming) = bind().await;
     let router = serve::builder(None, &limits())
         .unwrap()
-        .add_service(QueueServiceServer::new(Queue::new(db, CEILING)));
+        .add_service(Queue::new(db, CEILING).into_server());
     tokio::spawn(async move {
         let _ = router.serve_with_incoming(incoming).await;
     });

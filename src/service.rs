@@ -18,6 +18,7 @@ use tonic::Status;
 
 use crate::pb::yadgar::common::v1::Scope;
 use crate::pb::yadgar::queue::v1::queue_db_service_client::QueueDbServiceClient;
+use crate::pb::yadgar::queueapi::v1::queue_service_server::QueueServiceServer;
 
 pub mod caller;
 mod handlers;
@@ -26,6 +27,24 @@ pub mod twin;
 /// This service's name, on every telemetry record. ONE spelling, because a
 /// dashboard selects on it.
 pub const SERVICE: &str = "queue";
+
+/// The plan's payload bound: a job's `payload` is at most 4,194,304 bytes
+/// (plan "Schema"; the gRPC message limit memory meets).
+pub const PAYLOAD_BOUND: usize = 4_194_304;
+
+/// Room for one job's other fields (scope, idempotency, seal, id, ...) beside
+/// its payload, and for the answer's own fields.
+const ENVELOPE: usize = 65_536;
+
+/// The most jobs one `ClaimWrites` may ask for (`limit` 1..100, plan "Schema").
+pub const CLAIM_BATCH_MAX: usize = 100;
+
+/// The largest `ClaimWrites` answer, in bytes: the plan's batch maximum times
+/// one payload at its bound plus its envelope, plus the answer's own fields.
+/// The same rule as `write`'s `claim_decode_limit` (QU6), taken at the batch
+/// maximum. Tonic's own decode default is 4 MiB, which one job at the payload
+/// bound already passes. A bounded value, never `usize::MAX` (#1255).
+pub const CLAIM_ANSWER_LIMIT: usize = CLAIM_BATCH_MAX * (PAYLOAD_BOUND + ENVELOPE) + ENVELOPE;
 
 #[derive(Clone)]
 pub struct Queue {
@@ -39,9 +58,18 @@ pub struct Queue {
 impl Queue {
     pub fn new(channel: Channel, ceiling: Duration) -> Self {
         Self {
-            db: QueueDbServiceClient::new(channel),
+            // THE queue-db HOP: tonic decodes at 4 MiB unless told otherwise.
+            db: QueueDbServiceClient::new(channel).max_decoding_message_size(CLAIM_ANSWER_LIMIT),
             ceiling,
         }
+    }
+
+    /// The gRPC service for this handler: the ONE place the message limits
+    /// are set, so `main` and the tests serve the same thing.
+    pub fn into_server(self) -> QueueServiceServer<Self> {
+        // THE ANSWER TO `write`: tonic's encode default is unbounded, set
+        // here so the bound is stated and a tonic change cannot move it.
+        QueueServiceServer::new(self).max_encoding_message_size(CLAIM_ANSWER_LIMIT)
     }
 }
 
