@@ -390,5 +390,9 @@ topologySpread:
 
 networkPolicy:
   enabled: false
-  clients: [gateway]
+  # The four callers of `queue` (stage QU5 of `plans/the-queue-module.md`):
+  # the gateway calls DeliverNotices, `memory` and `wiki` call EnqueueWrite,
+  # and `write` calls ClaimWrites and SettleWrites. `tests/chart_clients.rs`
+  # holds this list and the one in `chart/ci/values.yaml` to the four.
+  clients: [gateway, memory, wiki, write]
   scrapeFrom: {}

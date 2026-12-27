@@ -28,6 +28,11 @@ tonic = { version = "0.14", default-features = false, features = [
   # adds no crate: `ring` has been in the lock file since the dial pin moved.
   "tls-ring",
 ] }
+# The generated QueueService server and QueueDbService client (build.rs), as
+# task and block generate their pair.
+tonic-prost = "0.14"
+prost = "0.14"
+prost-types = "0.14"
 # How this process starts, stops and restarts: ADR-0523's exit-on-change
 # rotation watcher, the SIGTERM drain, and the budget that bounds it. It was
 # three files in this repository and two others, and the copies had begun to
@@ -63,6 +68,9 @@ http = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 tokio = { version = "1", features = [

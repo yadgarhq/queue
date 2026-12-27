@@ -1,0 +1,219 @@
+//! What an admitted call sends to `queue-db`, and what comes back (stage QU5,
+//! criteria 1 and 5-7; ADR-1019 for the deadline).
+//!
+//! Every request carries every field set to a non-default value, so a field
+//! the handler drops, or changes, fails the equality with what `DbStub`
+//! received. Every answer likewise.
+
+mod support;
+
+use std::time::Duration;
+
+use prost::Message;
+use support::rig::{
+    as_caller, claim, claimed, deliver, delivered, enqueue, enqueued, every_rpc_answers, settle,
+    settled, Script, Seen,
+};
+use tonic::transport::Channel;
+use tonic::{Code, Request, Status};
+use yadgar_queue::pb::yadgar::queue::v1 as db;
+use yadgar_queue::pb::yadgar::queue::v1::WriteTarget;
+use yadgar_queue::pb::yadgar::queueapi::v1::queue_service_client::QueueServiceClient;
+
+/// Re-read `bytes` as the other twin: the twins carry the same fields at the
+/// same numbers, so equal bytes mean equal fields.
+fn as_twin<T: Message + Default>(m: &impl Message) -> T {
+    T::decode(m.encode_to_vec().as_slice()).expect("the twins share every field number")
+}
+
+/// Criterion 1: an admitted `EnqueueWrite` reaches `queue-db` with every
+/// field unchanged, the seal included, and the answer comes back unchanged.
+#[tokio::test]
+async fn an_admitted_enqueue_is_forwarded_whole_and_its_answer_passed_back() {
+    for (name, target) in [
+        ("memory-caller", WriteTarget::MemoryCreate),
+        ("wiki-caller", WriteTarget::WikiCreate),
+    ] {
+        let script = Script {
+            enqueue: Some(Ok(enqueued())),
+            ..Default::default()
+        };
+        let (mut client, seen, _served) = as_caller(name, script).await;
+        let request = enqueue(target);
+        let answer = client
+            .enqueue_write(request.clone())
+            .await
+            .expect("admitted")
+            .into_inner();
+        let sent: db::EnqueueWriteRequest = as_twin(&request);
+        assert_eq!(seen.lock().unwrap().enqueue, vec![sent], "{name}");
+        assert_eq!(seen.lock().unwrap().enqueue[0].seal, request.seal, "{name}");
+        assert_eq!(as_twin::<db::EnqueueWriteResponse>(&answer), enqueued());
+    }
+}
+
+#[tokio::test]
+async fn an_admitted_claim_is_forwarded_whole_and_its_jobs_passed_back() {
+    let script = Script {
+        claim: Some(Ok(claimed())),
+        ..Default::default()
+    };
+    let (mut client, seen, _served) = as_caller("write-caller", script).await;
+    let answer = client
+        .claim_writes(claim())
+        .await
+        .expect("admitted")
+        .into_inner();
+    assert_eq!(seen.lock().unwrap().claim, vec![as_twin(&claim())]);
+    assert_eq!(as_twin::<db::ClaimWritesResponse>(&answer), claimed());
+}
+
+#[tokio::test]
+async fn an_admitted_settle_is_forwarded_whole_and_its_counts_passed_back() {
+    let script = Script {
+        settle: Some(Ok(settled())),
+        ..Default::default()
+    };
+    let (mut client, seen, _served) = as_caller("write-caller", script).await;
+    let answer = client
+        .settle_writes(settle())
+        .await
+        .expect("admitted")
+        .into_inner();
+    assert_eq!(seen.lock().unwrap().settle, vec![as_twin(&settle())]);
+    assert_eq!(as_twin::<db::SettleWritesResponse>(&answer), settled());
+}
+
+#[tokio::test]
+async fn an_admitted_delivery_is_forwarded_whole_and_its_notices_passed_back() {
+    let script = Script {
+        deliver: Some(Ok(delivered())),
+        ..Default::default()
+    };
+    let (mut client, seen, _served) = as_caller("gateway-caller", script).await;
+    let answer = client
+        .deliver_notices(deliver())
+        .await
+        .expect("admitted")
+        .into_inner();
+    assert_eq!(seen.lock().unwrap().deliver, vec![as_twin(&deliver())]);
+    assert_eq!(as_twin::<db::DeliverNoticesResponse>(&answer), delivered());
+}
+
+/// Each RPC once, as its admitted caller, with `timeout` as the caller's
+/// `grpc-timeout` (none when `None`). Returns every answer and the record.
+async fn each_rpc_as_its_caller(
+    script: Script,
+    timeout: Option<Duration>,
+) -> Vec<(&'static str, Result<(), Status>, Seen)> {
+    fn with<T>(message: T, timeout: Option<Duration>) -> Request<T> {
+        let mut request = Request::new(message);
+        if let Some(t) = timeout {
+            request.set_timeout(t);
+        }
+        request
+    }
+    async fn take(seen: std::sync::Arc<std::sync::Mutex<Seen>>) -> Seen {
+        std::mem::take(&mut *seen.lock().unwrap())
+    }
+    let mut out = Vec::new();
+    let (mut c, s, _a) = as_caller("memory-caller", script.clone()).await;
+    let r = c
+        .enqueue_write(with(enqueue(WriteTarget::MemoryCreate), timeout))
+        .await;
+    out.push(("EnqueueWrite", r.map(drop), take(s).await));
+    let (mut c, s, _b) = as_caller("write-caller", script.clone()).await;
+    let r = c.claim_writes(with(claim(), timeout)).await;
+    out.push(("ClaimWrites", r.map(drop), take(s).await));
+    let (mut c, s, _c) = as_caller("write-caller", script.clone()).await;
+    let r = c.settle_writes(with(settle(), timeout)).await;
+    out.push(("SettleWrites", r.map(drop), take(s).await));
+    let (mut c, s, _d): (QueueServiceClient<Channel>, _, _) =
+        as_caller("gateway-caller", script).await;
+    let r = c.deliver_notices(with(deliver(), timeout)).await;
+    out.push(("DeliverNotices", r.map(drop), take(s).await));
+    out
+}
+
+/// A `grpc-timeout` header value as a duration (`PROTOCOL-HTTP2.md`).
+fn header(value: &str) -> Duration {
+    let (digits, unit) = value.split_at(value.len() - 1);
+    let n: u64 = digits.parse().expect("digits");
+    match unit {
+        "H" => Duration::from_secs(n * 3600),
+        "M" => Duration::from_secs(n * 60),
+        "S" => Duration::from_secs(n),
+        "m" => Duration::from_millis(n),
+        "u" => Duration::from_micros(n),
+        "n" => Duration::from_nanos(n),
+        other => panic!("unit {other:?} in {value:?}"),
+    }
+}
+
+/// Criterion 5: a caller `grpc-timeout` of 2 s bounds the `queue-db` call at
+/// 2 s or less (ADR-1019). The stub records the header it received, so the
+/// test reads the deadline `queue` sent rather than racing a hold against
+/// tonic's own server timeout (#1245).
+#[tokio::test]
+async fn a_two_second_caller_deadline_bounds_the_store_call() {
+    for (rpc, answer, seen) in
+        each_rpc_as_its_caller(Script::default(), Some(Duration::from_secs(2))).await
+    {
+        assert!(answer.is_ok(), "{rpc}: {answer:?}");
+        assert_eq!(seen.order, vec![rpc]);
+        let sent = header(seen.timeouts[0].as_deref().expect("a grpc-timeout header"));
+        assert!(
+            sent > Duration::ZERO && sent <= Duration::from_secs(2),
+            "{rpc}: queue-db was given {sent:?}"
+        );
+        assert!(
+            sent > Duration::from_secs(1),
+            "{rpc}: the bound is the caller's 2 s less a margin, not something smaller: {sent:?}"
+        );
+    }
+}
+
+/// Criterion 5, the other half: with no caller deadline the `queue-db` call
+/// carries at most `QUEUE_DB_REQUEST_TIMEOUT_SECONDS` (14 s here).
+#[tokio::test]
+async fn with_no_caller_deadline_the_store_call_carries_the_ceiling() {
+    for (rpc, answer, seen) in each_rpc_as_its_caller(Script::default(), None).await {
+        assert!(answer.is_ok(), "{rpc}: {answer:?}");
+        let sent = header(seen.timeouts[0].as_deref().expect("a grpc-timeout header"));
+        assert!(
+            sent > Duration::from_secs(13) && sent <= Duration::from_secs(14),
+            "{rpc}: queue-db was given {sent:?}"
+        );
+    }
+}
+
+/// Criteria 6 and 7: `UNAVAILABLE`, `INVALID_ARGUMENT` and
+/// `RESOURCE_EXHAUSTED` from `queue-db` reach the caller with the same code
+/// and the same message. The words a producer relays to a person survive
+/// (the agent-prompt#2 defect mapped such a refusal to `INTERNAL`).
+#[tokio::test]
+async fn a_store_refusal_passes_through_with_its_code_and_message() {
+    for (code, message) in [
+        (
+            Code::Unavailable,
+            "queue-db could not commit in time — retry",
+        ),
+        (
+            Code::InvalidArgument,
+            "summary must be 1-512 bytes and is 0",
+        ),
+        (
+            Code::ResourceExhausted,
+            "intake.perProjectMaxJobs (1000): project p1 holds 1000 pending jobs",
+        ),
+    ] {
+        for (rpc, answer, seen) in
+            each_rpc_as_its_caller(every_rpc_answers(code, message), None).await
+        {
+            let status = answer.expect_err("the store refused");
+            assert_eq!(status.code(), code, "{rpc}: {status:?}");
+            assert_eq!(status.message(), message, "{rpc}");
+            assert_eq!(seen.order, vec![rpc]);
+        }
+    }
+}
