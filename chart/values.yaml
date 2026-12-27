@@ -12,12 +12,24 @@ image:
 # the caller talking to one replica of the callee.
 replicaCount: 2
 
+# THE MEMORY LIMIT IS SIZED FOR THE LARGEST MESSAGES (#1255, #1262). A job at
+# the payload bound with its envelope is 4,259,840 bytes. These are estimates.
+#   - one `ClaimWrites` answer at `write`'s default drain.batch of 20:
+#     20 x 4,259,840 + 65,536 = 85,262,336 bytes (81 MiB), held 2x (the
+#     decoded struct, then the encode buffer to `write`) = 163 MiB;
+#   - one `EnqueueWrite` at the bound, held 3x (decode buffer, struct, encode
+#     buffer to `queue-db`; `twin::enqueue_request` moves the payload) = 12 MiB;
+#   - the process itself: about 40 MiB.
+# Two claims on one pod plus 8 enqueues in flight is
+# 2 x 163 + 8 x 12 + 40 = 462 MiB, which 512Mi holds. A claim at the batch
+# maximum of 100 is 407 MiB per copy and is NOT covered: raise the limit before
+# `drain.batch` goes above 20.
 resources:
   requests:
     cpu: 50m
     memory: 32Mi
   limits:
-    memory: 384Mi
+    memory: 512Mi
 
 # The HEADLESS Service of the -db twin (D23). Resolving this name yields every
 # ready pod address rather than one virtual IP, which is what makes client-side
