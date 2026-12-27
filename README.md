@@ -1,115 +1,44 @@
 # queue
 
-**This is `yadgarhq/module-template`, a GitHub template repository.** It holds
-the queue of a stateless **logic module**: boot, required knobs, serving TLS,
-the drain on SIGTERM, the certificate rotation watch, the lazy dial to its
-`-db` twin, and a chart that renders. It holds no domain code and serves no
-RPC. Its twin, the queue of a `-db`, is
-[`yadgarhq/module-template-db`](https://github.com/yadgarhq/module-template-db).
-It is copied from `yadgarhq/task`, with task's domain code removed (ADR-1617).
+The logic tier of the queue module (ADR-1617, ADR-1705). `queue` is the
+caller gate in front of `queue-db`: the write intake, where an accepted
+asynchronous write waits as a job until `write` applies it, and the pending
+notices that report a refused write (ADR-1701 to ADR-1704). This service holds
+no store and adds caller checks only: an admitted call goes to `queue-db`
+unchanged, and the answer comes back unchanged.
 
-Decisions in [`yadgarhq/docs`](https://github.com/yadgarhq/docs): D4 (the twin
-split), D23 (client-side balancing), D70 (how the protos get here).
+Decisions in [`yadgarhq/docs`](https://github.com/yadgarhq/docs): stage QU5 of
+`plans/the-queue-module.md`; ADR-0972 (fail closed with no caller name),
+ADR-1019 (the caller's deadline bounds every hop); D4 (the twin split), D23
+(client-side balancing), D67 (one telemetry record per call), D70 (how the
+protos get here).
 
-## Create a module from this template
+## The service
 
-The estate's modules come in twins (D4). A logic module comes from
-[`yadgarhq/module-template`](https://github.com/yadgarhq/module-template), and
-its `-db` comes from
-[`yadgarhq/module-template-db`](https://github.com/yadgarhq/module-template-db)
-(ADR-1617). A logic module with no store (for example `llm`) uses only the
-first template.
+`yadgar.queueapi.v1.QueueService`, vendored from `yadgarhq/proto` at the tag
+in `PROTO_VERSION`, over `yadgar.queue.v1.QueueDbService`.
 
-### 1. Create the repositories
+**Each RPC admits one named caller.** The handler reads the common name on
+the client certificate the listener verified, before any `queue-db` call:
 
-```bash
-gh repo create yadgarhq/<module>    --public --template yadgarhq/module-template
-gh repo create yadgarhq/<module>-db --public --template yadgarhq/module-template-db
-```
+| RPC              | admits                                                                 |
+| ---------------- | ---------------------------------------------------------------------- |
+| `EnqueueWrite`   | `memory-caller` with `MEMORY_CREATE`, `wiki-caller` with `WIKI_CREATE` |
+| `ClaimWrites`    | `write-caller`                                                         |
+| `SettleWrites`   | `write-caller`                                                         |
+| `DeliverNotices` | `gateway-caller`                                                       |
 
-Clone each one into `/tmp`, then install its hooks before the first edit:
+Every other leaf, every other target (`GRAPH_INDEX` and `GRAPH_FORGET` wait
+for stage QU14), and a call with no client-certificate name (cleartext, or a
+TLS client with no certificate) is `PERMISSION_DENIED`, and no `queue-db`
+call is made.
 
-```bash
-git clone git@github.com:yadgarhq/<module>.git /tmp/<module> && cd /tmp/<module>
-pre-commit install --install-hooks
-```
-
-### 2. Rename the queue token
-
-The word `queue` is the placeholder for the module name. It occurs in
-five spellings. Set each spelling of the new name, then run the block in the
-repository root. The block applies the replacements in this order, because
-`queue` is part of every other spelling.
-
-| token     | meaning                                        | example for `agent-prompt` |
-| --------- | ---------------------------------------------- | -------------------------- |
-| `queueDb` | the chart key of the `-db` twin (camel case)   | `agentPromptDb`            |
-| `QueueDb` | a Rust type or proto service name (Pascal)     | `AgentPromptDb`            |
-| `QUEUE`   | an environment variable prefix                 | `AGENT_PROMPT`             |
-| `queue_`  | a Rust identifier, crate path or database name | `agent_prompt_`            |
-| `queue`   | the module, crate, chart and Service name      | `agent-prompt`             |
-
-```bash
-kebab=agent-prompt snake=agent_prompt upper=AGENT_PROMPT camel=agentPrompt pascal=AgentPrompt
-git ls-files -z | xargs -0 sed -i \
-  -e "s/queueDb/${camel}Db/g" -e "s/QueueDb/${pascal}Db/g" \
-  -e "s/QUEUE/${upper}/g" \
-  -e "s/queue_/${snake}_/g" -e "s/_queue/_${snake}/g" \
-  -e "s/queue/${kebab}/g"
-git ls-files | grep -ci queue   # expect 0 file names
-git grep -ci queue               # expect no output
-```
-
-Then make the tree green again:
-
-```bash
-cargo fmt
-cargo build          # rewrites the package name in Cargo.lock
-cargo test --all-features   # a -db needs YADGAR_TEST_DSN (see "Local development")
-pre-commit run --all-files || pre-commit run --all-files   # prettier re-aligns tables
-```
-
-### 3. Make it the module's own
-
-- Replace this section and the title of this README with the module's purpose.
-- Set the `description` in `Cargo.toml` and `chart/Chart.yaml`.
-- Add the module's proto. Add its package to `PROTO_PATHS` and run
-  `make proto`, then copy `build.rs` and the `pb` module in `src/lib.rs` from
-  `yadgarhq/task` (or `task-db`). Keep `PROTO_VERSION`: the shared CI installs
-  `protoc` only when it exists, and `yadgar-telemetry` needs `protoc` to build.
-- Add the service. The places are marked `THE MODULE'S SERVICES GO HERE`
-  (`src/boot.rs` in a logic module, `src/main.rs` in a `-db`). In a `-db`,
-  add the first migration in `src/schema.rs`.
-
-### 4. Commit, then protect the repository
-
-An empty repository has no base for a pull request. So the first commit goes
-straight to `main`, signed and through the hooks (never `--no-verify`), before
-the rulesets exist. Every later change goes through a pull request.
-
-After the first push:
-
-- **Settings.** Squash merge only, title `PR_TITLE`, message `PR_BODY`, and
-  delete the branch on merge, as `yadgarhq/task` has them.
-- **Rulesets.** Copy `main` and `release-tags` from `yadgarhq/task` (they are
-  the same in every module repository, ADR-0996). `main` requires the check
-  `ci / passed`, which is the name of the `ci` job in `.github/workflows/ci.yaml`.
-- **Topics.** `yadgar-class-service` sets the hook class and opts the
-  repository in to releases: the next merge to `main` cuts `v0.1.0` and
-  publishes the image and chart. Set it when the module is ready to release.
-  `yadgar-deployable` wires the module into the estate; set it with the chart
-  and argocd wiring.
-- **Wiring.** Pin the chart in the parent chart `yadgarhq/chart`, add the
-  module to `yadgarhq/argocd`, and classify the new chart knobs (ADR-0705).
-- **Confirmation.** A new module needs the ADR-0574 confirmation first.
-
-### Keeping this template current
-
-The template repositories carry no class topic, so they never release. A
-consequence is that the actions fan-out and the sweep do not move their
-`yadgarhq/actions` hook rev; a person moves it in a pull request. ADR-1617's
-revisit trigger is a module that fails CI on creation because the template
-drifted.
+**An admitted call is a copy.** Each `queueapi/v1` message carries the fields
+of its `queue/v1` twin at the same numbers; `src/service/twin.rs` moves every
+field, the seal included. The `queue-db` call carries the caller's
+`grpc-timeout` less a margin, or `queueDb.requestTimeoutSeconds` when the
+caller sets none. A `queue-db` refusal reaches the caller with its code and
+its message unchanged.
 
 ## It holds no store, and that absence is the design
 

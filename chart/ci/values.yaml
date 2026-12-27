@@ -34,3 +34,8 @@ tls:
 queueDb:
   tls:
     enabled: true
+# networkPolicy.clients: the same list as `chart/values.yaml` (stage QU5 of
+# `plans/the-queue-module.md`), so every offline render measures the shipped
+# admission rule. `tests/chart_clients.rs` holds both files to the four.
+networkPolicy:
+  clients: [gateway, memory, wiki, write]
