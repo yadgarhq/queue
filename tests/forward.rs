@@ -217,3 +217,41 @@ async fn a_store_refusal_passes_through_with_its_code_and_message() {
         }
     }
 }
+
+/// #1255: a `ClaimWrites` answer above tonic's 4 MiB default relays end to end.
+/// One job at the plan's payload bound (4,194,304 bytes) is already above it.
+/// The caller's own client is raised here, as `write`'s is (QU6); the two hops
+/// under test are `queue`'s client of `queue-db` and `queue`'s own server.
+#[tokio::test]
+async fn a_claim_answer_above_four_mib_relays_end_to_end() {
+    const BOUND: usize = 4_194_304;
+    let mut big = support::rig::job(1);
+    big.payload = vec![7; BOUND];
+    let answer = db::ClaimWritesResponse {
+        jobs: vec![big, support::rig::job(2)],
+        ..claimed()
+    };
+    assert!(answer.encoded_len() > BOUND, "the premise: above 4 MiB");
+    let script = Script {
+        claim: Some(Ok(answer.clone())),
+        ..Default::default()
+    };
+    let (client, _seen, _served) = as_caller("write-caller", script).await;
+    let got = client
+        .max_decoding_message_size(yadgar_queue::service::CLAIM_ANSWER_LIMIT)
+        .claim_writes(claim())
+        .await
+        .expect("an answer above 4 MiB passes both hops")
+        .into_inner();
+    assert_eq!(as_twin::<db::ClaimWritesResponse>(&got), answer);
+}
+
+/// The limit follows the plan: batch 100 x (4 MiB + 64 KiB) + 64 KiB, the same
+/// rule as `write`'s `claim_decode_limit`.
+#[test]
+fn the_claim_limit_is_the_plans_batch_times_the_payload_bound_plus_slack() {
+    assert_eq!(
+        yadgar_queue::service::CLAIM_ANSWER_LIMIT,
+        100 * (4_194_304 + 65_536) + 65_536
+    );
+}
