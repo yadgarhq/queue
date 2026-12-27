@@ -17,7 +17,7 @@ resources:
     cpu: 50m
     memory: 32Mi
   limits:
-    memory: 128Mi
+    memory: 384Mi
 
 # The HEADLESS Service of the -db twin (D23). Resolving this name yields every
 # ready pod address rather than one virtual IP, which is what makes client-side
