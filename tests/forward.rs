@@ -255,3 +255,49 @@ fn the_claim_limit_is_the_plans_batch_times_the_payload_bound_plus_slack() {
         100 * (4_194_304 + 65_536) + 65_536
     );
 }
+
+/// #1262: an `EnqueueWrite` at the plan's payload bound, with every other field
+/// set, is above tonic's 4 MiB decode default. It reaches `queue-db` whole.
+#[tokio::test]
+async fn an_enqueue_at_the_payload_bound_is_forwarded_whole() {
+    const BOUND: usize = 4_194_304;
+    let script = Script {
+        enqueue: Some(Ok(enqueued())),
+        ..Default::default()
+    };
+    let (mut client, seen, _served) = as_caller("memory-caller", script).await;
+    let mut request = enqueue(WriteTarget::MemoryCreate);
+    request.payload = vec![7; BOUND];
+    assert!(request.encoded_len() > BOUND, "the premise: above 4 MiB");
+    let answer = client
+        .enqueue_write(request.clone())
+        .await
+        .expect("a request at the payload bound is decoded and forwarded")
+        .into_inner();
+    let sent: db::EnqueueWriteRequest = as_twin(&request);
+    assert_eq!(seen.lock().unwrap().enqueue, vec![sent]);
+    assert_eq!(as_twin::<db::EnqueueWriteResponse>(&answer), enqueued());
+}
+
+/// A request above the limit is refused as too large, before any handler runs.
+#[tokio::test]
+async fn an_enqueue_above_the_limit_is_refused_as_too_large() {
+    let (mut client, seen, _served) = as_caller("memory-caller", Script::default()).await;
+    let mut request = enqueue(WriteTarget::MemoryCreate);
+    request.payload = vec![7; yadgar_queue::service::ENQUEUE_REQUEST_LIMIT];
+    let status = client
+        .enqueue_write(request)
+        .await
+        .expect_err("above the limit");
+    assert_eq!(status.code(), Code::OutOfRange, "{}", status.message());
+    assert!(seen.lock().unwrap().enqueue.is_empty());
+}
+
+/// The limit follows the plan: the payload bound plus 64 KiB for the envelope.
+#[test]
+fn the_enqueue_limit_is_the_payload_bound_plus_the_envelope() {
+    assert_eq!(
+        yadgar_queue::service::ENQUEUE_REQUEST_LIMIT,
+        4_194_304 + 65_536
+    );
+}

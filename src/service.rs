@@ -36,6 +36,14 @@ pub const PAYLOAD_BOUND: usize = 4_194_304;
 /// its payload, and for the answer's own fields.
 const ENVELOPE: usize = 65_536;
 
+/// The largest request this server decodes: one `EnqueueWrite` at the payload
+/// bound plus its envelope (idempotency, scope, target, fingerprint, summary,
+/// seal). Tonic's decode default is 4 MiB, which a payload at the bound
+/// already passes, so a valid write at the bound was refused as `OUT_OF_RANGE`
+/// before any handler ran (#1262). `ClaimWrites`, `SettleWrites` and
+/// `DeliverNotices` requests are far below it, so one value serves every RPC.
+pub const ENQUEUE_REQUEST_LIMIT: usize = PAYLOAD_BOUND + ENVELOPE;
+
 /// The most jobs one `ClaimWrites` may ask for (`limit` 1..100, plan "Schema").
 pub const CLAIM_BATCH_MAX: usize = 100;
 
@@ -69,7 +77,11 @@ impl Queue {
     pub fn into_server(self) -> QueueServiceServer<Self> {
         // THE ANSWER TO `write`: tonic's encode default is unbounded, set
         // here so the bound is stated and a tonic change cannot move it.
-        QueueServiceServer::new(self).max_encoding_message_size(CLAIM_ANSWER_LIMIT)
+        // THE REQUEST FROM A PRODUCER: tonic decodes at 4 MiB unless told
+        // otherwise, which an `EnqueueWrite` at the payload bound passes (#1262).
+        QueueServiceServer::new(self)
+            .max_decoding_message_size(ENQUEUE_REQUEST_LIMIT)
+            .max_encoding_message_size(CLAIM_ANSWER_LIMIT)
     }
 }
 

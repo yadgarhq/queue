@@ -198,7 +198,12 @@ pub async fn db_stub(script: Script) -> (Channel, Arc<Mutex<Seen>>) {
     let (port, incoming) = bind().await;
     tokio::spawn(async move {
         let _ = Server::builder()
-            .add_service(QueueDbServiceServer::new(stub))
+            // The stand-in for `queue-db`, which decodes an `EnqueueWrite` at
+            // the payload bound (its own `REQUEST_DECODE_LIMIT`, #1262).
+            .add_service(
+                QueueDbServiceServer::new(stub)
+                    .max_decoding_message_size(yadgar_queue::service::ENQUEUE_REQUEST_LIMIT),
+            )
             .serve_with_incoming(incoming)
             .await;
     });
