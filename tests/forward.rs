@@ -187,6 +187,25 @@ async fn with_no_caller_deadline_the_store_call_carries_the_ceiling() {
     }
 }
 
+/// Criterion 5, the third half (ADR-1019): a caller `grpc-timeout` LONGER than
+/// the 14 s ceiling does not lengthen the `queue-db` call. The bound is
+/// min(ceiling, remaining - margin), so 30 s from the caller still sends at
+/// most 14 s on.
+#[tokio::test]
+async fn a_caller_deadline_longer_than_the_ceiling_is_capped_at_the_ceiling() {
+    for (rpc, answer, seen) in
+        each_rpc_as_its_caller(Script::default(), Some(Duration::from_secs(30))).await
+    {
+        assert!(answer.is_ok(), "{rpc}: {answer:?}");
+        assert_eq!(seen.order, vec![rpc]);
+        let sent = header(seen.timeouts[0].as_deref().expect("a grpc-timeout header"));
+        assert!(
+            sent > Duration::from_secs(13) && sent <= Duration::from_secs(14),
+            "{rpc}: a 30 s caller deadline must be cut to the 14 s ceiling: {sent:?}"
+        );
+    }
+}
+
 /// Criteria 6 and 7: `UNAVAILABLE`, `INVALID_ARGUMENT` and
 /// `RESOURCE_EXHAUSTED` from `queue-db` reach the caller with the same code
 /// and the same message. The words a producer relays to a person survive
