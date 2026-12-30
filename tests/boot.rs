@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use support::rig::{claim, db_channel, deliver, dial, enqueue, serve_tls, settle, Pki};
 use support::{cleartext_env, run_to_exit, Booted};
+use tonic::transport::Endpoint;
 use tonic::Code;
 use yadgar_queue::pb::yadgar::queue::v1::WriteTarget;
+use yadgar_queue::pb::yadgar::queueapi::v1::queue_service_client::QueueServiceClient;
 
 /// Criterion 8: with any one of the three unset, the boot refuses naming it.
 #[test]
@@ -51,6 +53,35 @@ fn the_binary_listens_with_nothing_at_queue_db() {
     vars.push(("QUEUE_DB_PORT", &closed));
     let mut booted = Booted::start(&vars);
     booted.wait_until_listening();
+}
+
+/// The shipped wiring mounts `QueueService` and gates it: one cleartext call to
+/// the booted binary is refused `PERMISSION_DENIED` for want of a
+/// client-certificate name. `UNIMPLEMENTED` would mean the service is not
+/// mounted; any other code would mean the gate is not in the path. Nothing
+/// listens at `queue-db`, so a call that passed the gate would be `UNAVAILABLE`.
+#[tokio::test]
+async fn the_booted_binary_mounts_queue_service_and_fails_closed() {
+    let listen = format!("127.0.0.1:{}", closed_port());
+    let mut vars = cleartext_env();
+    vars.retain(|(k, _)| *k != "LISTEN");
+    vars.push(("LISTEN", listen.as_str()));
+    let mut booted = Booted::start(&vars);
+    booted.wait_until_listening();
+    let channel = Endpoint::from_shared(format!("http://{listen}"))
+        .unwrap()
+        .connect()
+        .await
+        .expect("the listener is bound before the line is logged");
+    let status = QueueServiceClient::new(channel)
+        .deliver_notices(deliver())
+        .await
+        .expect_err("a cleartext call carries no name");
+    assert_eq!(status.code(), Code::PermissionDenied, "{status:?}");
+    assert!(
+        status.message().contains("no client-certificate name"),
+        "{status:?}"
+    );
 }
 
 /// A loopback port where nothing listens: bound, then closed.
